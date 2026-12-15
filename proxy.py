@@ -1,3 +1,4 @@
+import html
 import io
 import json
 import mimetypes
@@ -18,12 +19,13 @@ MAX_BODY_CHARS = 100000
 
 WATCH_PATH_PATTERN = re.compile(r"^/student/exams/[^/]+/watch/?$")
 IMG_SRC_PATTERN = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+IMG_TAG_PATTERN = re.compile(r'<img[^>]+src=["\']([^"\']+)["\'][^>]*>', re.IGNORECASE)
 BLOCK_WATCH_ENABLED = True
 
 LOGS = []
 FLOW_INDEX = {}
-MEDIA_CACHE = {}  # key: path (e.g. "/media/questions/...") -> {"bytes": b"...", "ctype": "image/png", "ext": ".png"}
-LAST_AUTH_HEADERS = {}  # menyimpan Cookie/User-Agent terbaru per host untuk fallback fetch
+MEDIA_CACHE = {}
+LAST_AUTH_HEADERS = {}
 STATE_LOCK = threading.Lock()
 
 
@@ -36,6 +38,51 @@ def get_local_ip() -> str:
         return ip
     except Exception:
         return "127.0.0.1"
+
+
+def clean_html_text(raw_html: str | None) -> str:
+    if not raw_html:
+        return ""
+    text = str(raw_html)
+    text = IMG_TAG_PATTERN.sub(lambda m: f" [Gambar: {m.group(1)}] ", text)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</p\s*>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text)
+    return text.strip()
+
+
+def parse_exam_take_questions(parsed_obj: dict) -> str:
+    questions = (
+        parsed_obj.get("props", {})
+        .get("attempt", {})
+        .get("questions", [])
+    )
+    if not isinstance(questions, list) or not questions:
+        return ""
+
+    blocks = []
+    for idx, q in enumerate(questions, start=1):
+        if not isinstance(q, dict):
+            continue
+        q_no = q.get("no", idx)
+        q_text = clean_html_text(q.get("body"))
+        lines = [f"{q_no}. {q_text}"]
+
+        options = q.get("options") or []
+        if isinstance(options, list) and options:
+            for opt in options:
+                if isinstance(opt, dict):
+                    opt_text = clean_html_text(opt.get("body"))
+                    lines.append(f"   - {opt_text}")
+        elif q.get("text") is not None or q.get("answer") is not None:
+            lines.append("   - (Jawaban isian / essay)")
+
+        blocks.append("\n".join(lines))
+
+    return "\n\n".join(blocks)
 
 
 def detect_image_ext(data: bytes, content_type: str) -> str:
@@ -102,7 +149,6 @@ def fetch_media_bytes(host: str, img_path: str) -> dict | None:
             return cached
         host_ctx = LAST_AUTH_HEADERS.get(host)
 
-    # Fallback: coba ambil langsung jika belum sempat ter-cache dari flow browser
     if img_path.startswith(("http://", "https://")):
         target_url = img_path
     elif host_ctx:
@@ -136,18 +182,20 @@ def is_watch_request(flow: http.HTTPFlow) -> bool:
     return bool(WATCH_PATH_PATTERN.match(clean_path))
 
 
-def extract_exam_take_data(raw_text: str | None) -> tuple[bool, list[dict]]:
+def extract_exam_take_data(raw_text: str | None) -> tuple[bool, list[dict], str]:
     if not raw_text:
-        return False, []
+        return False, [], ""
 
     is_exam_take = False
     images = []
+    parsed_questions_text = ""
     seen = set()
 
     try:
         parsed = json.loads(raw_text)
         if isinstance(parsed, dict) and parsed.get("component") == "Student/ExamTake":
             is_exam_take = True
+            parsed_questions_text = parse_exam_take_questions(parsed)
             questions = (
                 parsed.get("props", {})
                 .get("attempt", {})
@@ -186,7 +234,7 @@ def extract_exam_take_data(raw_text: str | None) -> tuple[bool, list[dict]]:
                 "base_name": f"gambar_{idx:02d}_{base_id}",
             })
 
-    return is_exam_take, images
+    return is_exam_take, images, parsed_questions_text
 
 
 def format_text_or_json(raw_text: str | None, fallback_query: dict | None = None) -> str:
@@ -211,7 +259,7 @@ def add_request_log(flow: http.HTTPFlow, blocked: bool = False) -> None:
         return
 
     req_body = flow.request.get_text(strict=False)
-    pinned, images = extract_exam_take_data(req_body)
+    pinned, images, parsed_questions = extract_exam_take_data(req_body)
 
     entry = {
         "id": id(flow),
@@ -222,6 +270,7 @@ def add_request_log(flow: http.HTTPFlow, blocked: bool = False) -> None:
         "status": "BLOCKED (403)" if blocked else "PENDING",
         "pinned": pinned,
         "images": images,
+        "parsed_questions": parsed_questions,
         "is_watch": is_watch_request(flow),
         "payload": format_text_or_json(req_body, dict(flow.request.query) if flow.request.query else None),
         "response": "Blocked by proxy (403)" if blocked else "(menunggu response...)",
@@ -252,12 +301,13 @@ def update_response_log(flow: http.HTTPFlow) -> None:
             raw_resp = flow.response.get_text(strict=False)
             resp_text = format_text_or_json(raw_resp)
 
-            # Jika Student/ExamTake datang dari response JSON (mis. Inertia), ekstrak juga gambarnya
-            is_exam_take, images = extract_exam_take_data(raw_resp)
+            is_exam_take, images, parsed_questions = extract_exam_take_data(raw_resp)
             if is_exam_take:
                 entry["pinned"] = True
                 if images:
                     entry["images"] = images
+                if parsed_questions:
+                    entry["parsed_questions"] = parsed_questions
 
         entry["status"] = str(flow.response.status_code)
         entry["response"] = resp_text
@@ -268,7 +318,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Naikod Proxy</title>
+  <title>Proxy GET/POST + ExamTake Parser</title>
   <style>
     body { font-family: Arial, sans-serif; margin: 12px; background: #111827; color: #f9fafb; }
     .top { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
@@ -300,9 +350,11 @@ HTML_PAGE = """<!DOCTYPE html>
     .img-label { font-size: 11px; color: #cbd5e1; word-break: break-all; }
     .dl-btn { padding: 5px 8px; font-size: 12px; background: #0284c7; border-color: #0284c7; text-align: center; }
     .dl-all-btn { padding: 6px 10px; font-size: 12px; background: #d97706; border-color: #d97706; }
-    .sec-head { display: flex; justify-content: space-between; align-items: center; margin: 8px 0 4px 0; font-size: 12px; color: #d1d5db; font-weight: bold; }
+    .sec-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0 4px 0; font-size: 12px; color: #d1d5db; font-weight: bold; }
+    .btn-group { display: flex; gap: 6px; flex-wrap: wrap; }
     pre { background: #0f172a; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; margin: 0; white-space: pre-wrap; word-break: break-word; max-height: 240px; }
     .copy-btn { padding: 4px 9px; font-size: 12px; background: #059669; border-color: #059669; }
+    .copy-q { background: #d97706; border-color: #d97706; }
     .copy-resp { background: #7c3aed; border-color: #7c3aed; }
   </style>
 </head>
@@ -311,7 +363,6 @@ HTML_PAGE = """<!DOCTYPE html>
     <button id="watchToggleBtn" class="disallow" onclick="toggleWatchBlock()">/watch: DISALLOW (403)</button>
     <button id="examTakeFilterBtn" class="secondary" onclick="toggleExamTakeFilter()">Filter: Student/ExamTake</button>
     <button class="gemini" onclick="openGeminiTab()">Buka Gemini (Tab Baru)</button>
-    <button class="gemini" onclick="openGrokTab()">Buka Grok (Tab Baru)</button>
   </div>
 
   <div class="top">
@@ -340,10 +391,6 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function openGeminiTab() {
       window.open("https://gemini.google.com", "_blank", "noopener,noreferrer");
-    }
-
-    function openGrokTab() {
-      window.open("https://grok.com", "_blank", "noopener,noreferrer");
     }
 
     async function fetchState() {
@@ -458,6 +505,17 @@ HTML_PAGE = """<!DOCTYPE html>
       `;
     }
 
+    function parsedQuestionsHtml(item) {
+      if (!item.parsed_questions) return "";
+      return `
+        <div class="sec-head">
+          <span>SOAL & JAWABAN TERPARSE</span>
+          <button class="copy-btn copy-q" data-type="questions">Copy Pertanyaan</button>
+        </div>
+        <pre>${escapeHtml(item.parsed_questions)}</pre>
+      `;
+    }
+
     function cardHtml(item, idx, listName) {
       const pinBadge = item.pinned ? '<span class="pin-badge">PINNED: ExamTake</span>' : "";
       return `
@@ -473,16 +531,19 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="url">${escapeHtml(item.url)}</div>
 
           ${imagesSectionHtml(item)}
+          ${parsedQuestionsHtml(item)}
 
           <div class="sec-head">
             <span>REQUEST PAYLOAD</span>
-            <button class="copy-btn" data-list="${listName}" data-type="payload" data-idx="${idx}">Copy Payload</button>
+            <div class="btn-group">
+              <button class="copy-btn" data-list="${listName}" data-type="payload" data-idx="${idx}">Copy Payload</button>
+              <button class="copy-btn copy-resp" data-list="${listName}" data-type="response" data-idx="${idx}">Copy Response</button>
+            </div>
           </div>
           <pre>${escapeHtml(item.payload)}</pre>
 
           <div class="sec-head">
             <span>RESPONSE BODY</span>
-            <button class="copy-btn copy-resp" data-list="${listName}" data-type="response" data-idx="${idx}">Copy Response</button>
           </div>
           <pre>${escapeHtml(item.response)}</pre>
         </div>
@@ -494,7 +555,9 @@ HTML_PAGE = """<!DOCTYPE html>
         const idx = Number(btn.getAttribute("data-idx"));
         const type = btn.getAttribute("data-type");
         btn.addEventListener("click", () => {
-          const val = type === "response" ? sourceArray[idx].response : sourceArray[idx].payload;
+          let val = sourceArray[idx].payload;
+          if (type === "response") val = sourceArray[idx].response;
+          else if (type === "questions") val = sourceArray[idx].parsed_questions || "";
           copyText(val, btn);
         });
       });
@@ -512,11 +575,14 @@ HTML_PAGE = """<!DOCTYPE html>
           item.url.toLowerCase().includes(q) ||
           item.host.toLowerCase().includes(q) ||
           item.payload.toLowerCase().includes(q) ||
-          item.response.toLowerCase().includes(q)
+          item.response.toLowerCase().includes(q) ||
+          (item.parsed_questions || "").toLowerCase().includes(q)
         );
       });
 
-      const currentHash = JSON.stringify(filtered.map(i => [i.id, i.status, i.pinned, (i.images || []).length]));
+      const currentHash = JSON.stringify(filtered.map(i => [
+        i.id, i.status, i.pinned, (i.images || []).length, Boolean(i.parsed_questions)
+      ]));
       if (currentHash === lastRenderHash) return;
       lastRenderHash = currentHash;
 
